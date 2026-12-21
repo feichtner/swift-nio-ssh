@@ -2974,3 +2974,195 @@ extension ChildChannelMultiplexerTests {
         }
     }
 }
+
+private final class RemoteEOFRecordingHandler: ChannelInboundHandler {
+    typealias InboundIn = SSHChannelData
+
+    enum Event: Equatable {
+        case remoteEOF
+        case data(String)
+        case inputClosed
+        case error(NIOSSHError.ErrorType?)
+        case inactive
+    }
+
+    var events: [Event] = []
+    private let onRemoteEOF: ((ChannelHandlerContext) -> Void)?
+
+    init(onRemoteEOF: ((ChannelHandlerContext) -> Void)? = nil) {
+        self.onRemoteEOF = onRemoteEOF
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let payload = self.unwrapInboundIn(data)
+        if case .byteBuffer(var buffer) = payload.data,
+            let text = buffer.readString(length: buffer.readableBytes)
+        {
+            self.events.append(.data(text))
+        }
+        context.fireChannelRead(data)
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        switch event {
+        case is SSHChannelRemoteEOFEvent:
+            self.events.append(.remoteEOF)
+            self.onRemoteEOF?(context)
+        case let channelEvent as ChannelEvent where channelEvent == .inputClosed:
+            self.events.append(.inputClosed)
+        default:
+            break
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        self.events.append(.error((error as? NIOSSHError)?.type))
+        context.fireErrorCaught(error)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.events.append(.inactive)
+        context.fireChannelInactive()
+    }
+}
+
+extension ChildChannelMultiplexerTests {
+    private func pausedRemoteEOFChild(
+        _ h: TestHarness,
+        peerID: UInt32,
+        allowRemoteHalfClosure: Bool,
+        onRemoteEOF: ((ChannelHandlerContext) -> Void)? = nil
+    ) throws -> (Channel, UInt32, NIOLoopBound<RemoteEOFRecordingHandler>) {
+        let childBox = NIOLoopBoundBox<Channel?>(nil, eventLoop: h.eventLoop)
+        let recorder = NIOLoopBound(RemoteEOFRecordingHandler(onRemoteEOF: onRemoteEOF), eventLoop: h.eventLoop)
+        h.multiplexer.createChildChannel(channelType: .session) { channel, _ in
+            childBox.value = channel
+            return channel.eventLoop.makeCompletedFuture {
+                try channel.syncOptions!.setOption(.autoRead, value: false)
+                try channel.syncOptions!.setOption(.allowRemoteHalfClosure, value: allowRemoteHalfClosure)
+                try channel.pipeline.syncOperations.addHandler(recorder.value)
+            }
+        }
+        let child = try XCTUnwrap(childBox.value)
+        let id = try XCTUnwrap(self.assertChannelOpen(h.flushedMessages.last))
+        try h.multiplexer.receiveMessage(self.openConfirmation(originalChannelID: id, peerChannelID: peerID))
+        XCTAssertTrue(child.isActive)
+        return (child, id, recorder)
+    }
+
+    func testRemoteEOFFiresWithoutReadDemandAndPreservesOrderedTail() throws {
+        XCTAssertEqual(Set([SSHChannelRemoteEOFEvent(), SSHChannelRemoteEOFEvent()]).count, 1)
+        let h = self.harnessForbiddingInboundChannels()
+        defer { h.finish() }
+        let (child, id, recorder) = try self.pausedRemoteEOFChild(h, peerID: 90, allowRemoteHalfClosure: true)
+        try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "head")))
+        try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "tail")))
+        try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+        h.multiplexer.parentChannelReadComplete()
+        XCTAssertEqual(recorder.value.events, [.remoteEOF])
+        XCTAssertTrue(child.isActive)
+        XCTAssertEqual(self.closeCount(h, peerID: 90), 0)
+        child.read()
+        XCTAssertEqual(recorder.value.events, [.remoteEOF, .data("head"), .data("tail"), .inputClosed])
+        XCTAssertTrue(child.isActive)
+        XCTAssertEqual(self.closeCount(h, peerID: 90), 0)
+    }
+
+    func testRemoteEOFReentrantAbortFlushesOrderedDataAndEOF() throws {
+        let h = self.harness(maximumReservations: 1)
+        defer { h.finish() }
+        let abortOutcome = NIOLoopBoundBox<Result<Void, Error>?>(nil, eventLoop: h.eventLoop)
+        let (child, id, recorder) = try self.pausedRemoteEOFChild(h, peerID: 91, allowRemoteHalfClosure: true) {
+            context in
+            context.channel.triggerUserOutboundEvent(SSHChannelAbortEvent()).whenComplete {
+                abortOutcome.value = $0
+            }
+        }
+        try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "head")))
+        try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+        h.eventLoop.run()
+        XCTAssertEqual(
+            recorder.value.events,
+            [.remoteEOF, .data("head"), .inputClosed, .error(.channelAborted), .inactive]
+        )
+        if case .failure(let error)? = abortOutcome.value {
+            XCTAssertEqual((error as? NIOSSHError)?.type, .channelAborted)
+        } else {
+            XCTFail("Expected re-entrant abort failure")
+        }
+        XCTAssertFalse(child.isActive)
+        XCTAssertEqual(self.closeCount(h, peerID: 91), 1)
+        XCTAssertTrue(h.delegate._channel.isActive)
+        XCTAssertEqual(h.multiplexer.availableChannelReservations, 0)
+        try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+        XCTAssertEqual(h.multiplexer.availableChannelReservations, 1)
+    }
+
+    func testRemoteEOFReentrantCloseAndRead() throws {
+        do {
+            let h = self.harnessForbiddingInboundChannels()
+            defer { h.finish() }
+            let (child, id, recorder) = try self.pausedRemoteEOFChild(h, peerID: 92, allowRemoteHalfClosure: true) {
+                $0.read()
+            }
+            try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "head")))
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            XCTAssertEqual(recorder.value.events, [.remoteEOF, .data("head"), .inputClosed])
+            XCTAssertTrue(child.isActive)
+            XCTAssertEqual(self.closeCount(h, peerID: 92), 0)
+        }
+        do {
+            let h = self.harnessForbiddingInboundChannels()
+            defer { h.finish() }
+            let (child, id, recorder) = try self.pausedRemoteEOFChild(h, peerID: 93, allowRemoteHalfClosure: true) {
+                $0.close(promise: nil)
+            }
+            let closed = NIOLoopBoundBox<Result<Void, Error>?>(nil, eventLoop: h.eventLoop)
+            child.closeFuture.whenComplete { closed.value = $0 }
+            try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "head")))
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            XCTAssertEqual(recorder.value.events, [.remoteEOF])
+            XCTAssertEqual(self.closeCount(h, peerID: 93), 1)
+            XCTAssertTrue(child.isActive)
+            try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+            h.eventLoop.run()
+            XCTAssertEqual(recorder.value.events, [.remoteEOF, .data("head"), .inputClosed, .inactive])
+            guard case .success? = closed.value else { return XCTFail("Re-entrant close did not finish cleanly") }
+            XCTAssertFalse(child.isActive)
+            XCTAssertEqual(self.closeCount(h, peerID: 93), 1)
+        }
+    }
+
+    func testRemoteEOFNonHalfClosureAndDuplicateRefusal() throws {
+        do {
+            let h = self.harnessForbiddingInboundChannels()
+            defer { h.finish() }
+            let (child, id, recorder) = try self.pausedRemoteEOFChild(h, peerID: 94, allowRemoteHalfClosure: false)
+            try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "head")))
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            h.multiplexer.parentChannelReadComplete()
+            XCTAssertEqual(recorder.value.events, [])
+            XCTAssertEqual(self.closeCount(h, peerID: 94), 1)
+            XCTAssertTrue(child.isActive)
+        }
+        do {
+            let h = self.harnessForbiddingInboundChannels()
+            defer { h.finish() }
+            let (child, id, recorder) = try self.pausedRemoteEOFChild(h, peerID: 95, allowRemoteHalfClosure: true)
+            try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "head")))
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            XCTAssertEqual(recorder.value.events, [.remoteEOF])
+            XCTAssertTrue(child.isActive)
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            h.eventLoop.run()
+            XCTAssertEqual(
+                recorder.value.events,
+                [.remoteEOF, .data("head"), .inputClosed, .error(.protocolViolation), .inactive]
+            )
+            XCTAssertEqual(recorder.value.events.filter { $0 == .remoteEOF }.count, 1)
+            XCTAssertFalse(child.isActive)
+            XCTAssertEqual(self.closeCount(h, peerID: 95), 1)
+        }
+    }
+}
