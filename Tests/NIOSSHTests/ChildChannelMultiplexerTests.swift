@@ -2974,3 +2974,200 @@ extension ChildChannelMultiplexerTests {
         }
     }
 }
+
+/// Ordered log of what a half-closing child publishes; optionally reenters on
+/// `SSHChannelRemoteEOFEvent` (TERM-KITTY-S09 seam, codex-review-9 F1/F6).
+private final class RemoteEOFLog: ChannelInboundHandler {
+    typealias InboundIn = SSHChannelData
+
+    var log: [String] = []
+    var onRemoteEOF: ((ChannelHandlerContext) -> Void)?
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if case .byteBuffer(let bytes) = self.unwrapInboundIn(data).data {
+            self.log.append("data:" + String(buffer: bytes))
+        }
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is SSHChannelRemoteEOFEvent {
+            self.log.append("remoteEOF")
+            self.onRemoteEOF?(context)
+        } else if let event = event as? ChannelEvent, event == .inputClosed {
+            self.log.append("inputClosed")
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        self.log.append("error")
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.log.append("inactive")
+        context.fireChannelInactive()
+    }
+}
+
+extension ChildChannelMultiplexerTests {
+    /// A confirmed child that never had read demand: autoRead is off before
+    /// activation, so nothing is delivered until the test calls read().
+    private func zeroDemandChild(
+        _ h: TestHarness,
+        peerID: UInt32,
+        halfClosure: Bool = true
+    ) throws -> (Channel, UInt32, RemoteEOFLog) {
+        let log = RemoteEOFLog()
+        var child: Channel?
+        h.multiplexer.createChildChannel(channelType: .session) { channel, _ in
+            child = channel
+            return channel.eventLoop.makeCompletedFuture {
+                let options = channel.syncOptions!
+                try options.setOption(.autoRead, value: false)
+                try options.setOption(.allowRemoteHalfClosure, value: halfClosure)
+                try channel.pipeline.syncOperations.addHandler(log)
+            }
+        }
+        let channel = try XCTUnwrap(child)
+        let id = try XCTUnwrap(self.assertChannelOpen(h.flushedMessages.last))
+        try h.multiplexer.receiveMessage(self.openConfirmation(originalChannelID: id, peerChannelID: peerID))
+        XCTAssertTrue(channel.isActive)
+        return (channel, id, log)
+    }
+
+    /// Two data frames then EOF, with the peer withholding CLOSE.
+    private func deliverDataThenEOF(_ h: TestHarness, id: UInt32) throws {
+        try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "a")))
+        try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "b")))
+        try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+    }
+
+    // A1: the event needs no read demand; the ordered tail stays queued.
+    func testRemoteEOFFiresWithoutReadDemandAndPreservesOrderedTail() throws {
+        let h = self.harness(maximumReservations: 1)
+        defer { h.finish() }
+        let (child, id, log) = try self.zeroDemandChild(h, peerID: 90)
+        try self.deliverDataThenEOF(h, id: id)
+        XCTAssertEqual(log.log, ["remoteEOF"])
+        h.multiplexer.parentChannelReadComplete()
+        XCTAssertEqual(log.log, ["remoteEOF"], "no read demand: data and inputClosed stay queued")
+        XCTAssertEqual(self.closeCount(h, peerID: 90), 0)
+        XCTAssertTrue(child.isActive)
+        child.read()
+        XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed"])
+        try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+        h.eventLoop.run()
+        XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed", "inactive"])
+        XCTAssertEqual(self.closeCount(h, peerID: 90), 1)
+        XCTAssertEqual(h.multiplexer.availableChannelReservations, 1)
+    }
+
+    // A1b: the event is unconditional on the half-closure path: also with read
+    // demand outstanding, and for a data-less EOF after our own output close.
+    func testRemoteEOFFiresWithReadDemandAndAfterLocalOutputClose() throws {
+        for localOutputClosed in [false, true] {
+            let h = self.harness(maximumReservations: 1)
+            defer { h.finish() }
+            let (child, id, log) = try self.zeroDemandChild(h, peerID: 95)
+            if localOutputClosed {
+                child.close(mode: .output, promise: nil)
+                let sentEOF = h.flushedMessages.filter {
+                    if case .channelEOF = $0 { return true }
+                    return false
+                }
+                XCTAssertEqual(sentEOF.count, 1)
+            } else {
+                child.read()
+                try h.multiplexer.receiveMessage(self.data(peerChannelID: id, data: ByteBuffer(string: "a")))
+            }
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            XCTAssertEqual(log.log, ["remoteEOF"])
+            if localOutputClosed { child.read() } else { h.multiplexer.parentChannelReadComplete() }
+            let drained = localOutputClosed ? ["remoteEOF", "inputClosed"] : ["remoteEOF", "data:a", "inputClosed"]
+            XCTAssertEqual(log.log, drained)
+            try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+            h.eventLoop.run()
+            XCTAssertEqual(log.log.filter { $0 == "remoteEOF" }.count, 1)
+            XCTAssertEqual(log.log.last, "inactive")
+        }
+    }
+
+    // A2: a re-entrant abort sees committed state and drains data, then EOF.
+    func testRemoteEOFReentrantAbortFlushesOrderedDataAndEOF() throws {
+        let h = self.harness(maximumReservations: 1)
+        defer { h.finish() }
+        let (child, id, log) = try self.zeroDemandChild(h, peerID: 91)
+        let terminal = NIOLoopBoundBox<Error?>(nil, eventLoop: h.eventLoop)
+        child.closeFuture.whenFailure { terminal.value = $0 }
+        log.onRemoteEOF = { $0.triggerUserOutboundEvent(SSHChannelAbortEvent(), promise: nil) }
+        try self.deliverDataThenEOF(h, id: id)
+        h.eventLoop.run()
+        XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed", "error", "inactive"])
+        XCTAssertEqual((terminal.value as? NIOSSHError)?.type, .channelAborted)
+        XCTAssertFalse(child.isActive)
+        XCTAssertTrue(h.delegate._channel.isActive)
+        XCTAssertEqual(self.closeCount(h, peerID: 91), 1)
+        XCTAssertEqual(h.multiplexer.availableChannelReservations, 0, "quarantined until the peer's CLOSE")
+        try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+        XCTAssertEqual(h.multiplexer.availableChannelReservations, 1)
+        XCTAssertEqual(log.log.filter { $0 == "remoteEOF" || $0 == "inputClosed" }.count, 2)
+    }
+
+    // A3: re-entrant close (drains on the peer's CLOSE) and re-entrant read
+    // (drains immediately), both in stream order and exactly once.
+    func testRemoteEOFReentrantCloseAndRead() throws {
+        for reentrantRead in [false, true] {
+            let h = self.harness(maximumReservations: 1)
+            defer { h.finish() }
+            let (child, id, log) = try self.zeroDemandChild(h, peerID: 92)
+            let closed = NIOLoopBoundBox<Bool>(false, eventLoop: h.eventLoop)
+            child.closeFuture.whenSuccess { closed.value = true }
+            log.onRemoteEOF = { context in
+                if reentrantRead { context.read() } else { context.close(promise: nil) }
+            }
+            try self.deliverDataThenEOF(h, id: id)
+            if reentrantRead {
+                XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed"])
+                XCTAssertEqual(self.closeCount(h, peerID: 92), 0)
+                XCTAssertTrue(child.isActive)
+            } else {
+                XCTAssertEqual(log.log, ["remoteEOF"])
+                XCTAssertEqual(self.closeCount(h, peerID: 92), 1)
+            }
+            try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+            h.eventLoop.run()
+            XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed", "inactive"])
+            XCTAssertEqual(self.closeCount(h, peerID: 92), 1)
+            XCTAssertTrue(closed.value)
+            XCTAssertEqual(h.multiplexer.availableChannelReservations, 1)
+        }
+    }
+
+    // A4: never fired without half-closure; a duplicate EOF is refused by the
+    // state machine before a second event.
+    func testRemoteEOFNonHalfClosureAndDuplicateRefusal() throws {
+        do {
+            let h = self.harness(maximumReservations: 1)
+            defer { h.finish() }
+            let (_, id, log) = try self.zeroDemandChild(h, peerID: 93, halfClosure: false)
+            try self.deliverDataThenEOF(h, id: id)
+            XCTAssertFalse(log.log.contains("remoteEOF"))
+            h.multiplexer.parentChannelReadComplete()  // EOF only queued the promoted CLOSE.
+            XCTAssertEqual(self.closeCount(h, peerID: 93), 1)
+            XCTAssertFalse(log.log.contains("remoteEOF"))
+        }
+        do {
+            let h = self.harness(maximumReservations: 1)
+            defer { h.finish() }
+            let (child, id, log) = try self.zeroDemandChild(h, peerID: 94)
+            let terminal = NIOLoopBoundBox<Error?>(nil, eventLoop: h.eventLoop)
+            child.closeFuture.whenFailure { terminal.value = $0 }
+            try self.deliverDataThenEOF(h, id: id)
+            try h.multiplexer.receiveMessage(self.eof(peerChannelID: id))
+            h.eventLoop.run()
+            XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed", "error", "inactive"])
+            XCTAssertEqual((terminal.value as? NIOSSHError)?.type, .protocolViolation)
+            XCTAssertFalse(child.isActive)
+        }
+    }
+}
