@@ -661,7 +661,8 @@ extension SSHChildChannel: Channel, ChannelCore {
         // reservation is transferred, never briefly released or counted twice.
         self.multiplexer.childChannelErrored(
             channelID: self.state.localChannelIdentifier,
-            quarantine: quarantine
+            quarantine: quarantine,
+            error: error
         )
         self.writePendingToMultiplexer()
 

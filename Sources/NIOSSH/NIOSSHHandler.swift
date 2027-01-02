@@ -605,6 +605,8 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
         self.context != nil && !self.writingFrame && self.stateMachine.canSendChannelControlMessages
     }
 
+    var mustHoldChannelMessages: Bool { false }
+
     func writeTerminalControl(_ message: SSHMessage) throws {
         try self.writeTerminalControl(message, promise: nil)
     }
@@ -628,6 +630,7 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
     func terminalControlWriteFailed(_ error: Error) {
         // A parent already inactive needs no second close or teardown error.
         guard let context = self.context, context.channel.isActive else { return }
+        self.multiplexer?.transportIsClosing()
         context.fireErrorCaught(error)
         context.close(promise: nil)
     }
