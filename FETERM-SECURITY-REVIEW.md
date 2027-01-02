@@ -124,10 +124,28 @@ against the actual compile flags rather than the manifest:
 ## Standing recommendations
 
 1. Track upstream: re-run `git rev-list --count` both ways before each
-   consuming-app release; upstream security fixes should be rebased
-   under the four patches promptly.
+   consuming-app release; upstream security fixes should be taken
+   in promptly, by merging the upstream tag.
 2. If a fifth patch ever adds ChaCha20-Poly1305, implement strict KEX
    (`kex-strict-c-v00@openssh.com`) in the same change — see the
    Terrapin note above.
 3. Upstreaming the KEX patches to `apple/swift-nio-ssh` would retire
    most of this document; they are deliberately self-contained for it.
+
+## Upstream 0.15.5 taken in (2027-01-02 addendum)
+
+Base moved from `3ec28149` (#247) to tag `0.15.5` (`e5c5ca7f`), eight
+upstream commits. Two of them harden how packets are read (#265, #268).
+
+- **Our delta is unchanged.** Against its upstream base this fork changes
+  the same lines as before, except the swift-crypto range, where upstream's
+  old upper bound was the context.
+- **Two conflicts.** `NIOSSHHandler.channelRead`: upstream's check for a
+  failed connection comes first, then our drain of owed control messages.
+  `Package.swift`: our lower bound 4.5.1, upper bound below 6.0.0.
+- **The hybrid key exchanges get the new check.** They reach transport
+  protection through upstream's `makeProtection`, like every other exchange.
+- **For users of the library:** after an error while reading, further input
+  is dropped and the connection stays open until the user's pipeline closes
+  it. A pipeline without a handler that closes on errors must add one.
+- Benchmark thresholds are unchanged; the pull request workflow checks them.
