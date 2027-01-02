@@ -1248,6 +1248,18 @@ extension SSHConnectionStateMachine {
         }
     }
 
+    /// True from the peer's or our KEXINIT until our NEWKEYS, when a channel
+    /// message must wait. Never true in the first handshake or after a disconnect.
+    var mustHoldChannelMessages: Bool {
+        switch self.state {
+        case .receivedKexInitWhenActive, .sentKexInitWhenActive, .rekeying, .rekeyingReceivedNewKeysState:
+            return true
+        case .idle, .sentVersion, .keyExchange, .receivedNewKeys, .sentNewKeys, .userAuthentication, .active,
+            .rekeyingSentNewKeysState, .receivedDisconnect, .sentDisconnect:
+            return false
+        }
+    }
+
     var isActive: Bool {
         switch self.state {
         case .active:

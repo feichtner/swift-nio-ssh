@@ -1369,3 +1369,201 @@ extension EndToEndTests {
         XCTAssertTrue(pair.server.isActive)
     }
 }
+
+/// Accepts every host key, but only on demand once `isSlow` is set.
+private final class SlowHostKeyDelegate: NIOSSHClientServerAuthenticationDelegate {
+    var isSlow = false
+    var waiting: EventLoopPromise<Void>?
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+        if self.isSlow {
+            self.waiting = validationCompletePromise
+        } else {
+            validationCompletePromise.succeed(())
+        }
+    }
+}
+
+/// Keeps the answer to a forwarding request open until the test gives it.
+private final class SlowForwardingDelegate: GlobalRequestDelegate {
+    var waiting: EventLoopPromise<GlobalRequest.TCPForwardingResponse>?
+
+    func tcpForwardingRequest(
+        _ request: GlobalRequest.TCPForwardingRequest,
+        handler: NIOSSHHandler,
+        promise: EventLoopPromise<GlobalRequest.TCPForwardingResponse>
+    ) {
+        self.waiting = promise
+    }
+}
+
+extension EndToEndTests {
+    private func connectedPair(_ harness: TestHarness = TestHarness()) throws -> BackToBackEmbeddedChannel {
+        let pair = BackToBackEmbeddedChannel()
+        try pair.configureWithHarness(harness)
+        try pair.activate()
+        try pair.interactInMemory()
+        return pair
+    }
+
+    /// Starts a key exchange and stops it before the client may send again.
+    private func startRekey(_ pair: BackToBackEmbeddedChannel, serverInitiated: Bool) throws {
+        if serverInitiated {
+            try XCTUnwrap(pair.serverSSHHandler)._rekey()
+            try pair.client.writeInbound(XCTUnwrap(pair.server.readOutbound(as: IOData.self)))
+        } else {
+            try XCTUnwrap(pair.clientSSHHandler)._rekey()
+        }
+        XCTAssertTrue(try XCTUnwrap(pair.clientSSHHandler).mustHoldChannelMessages)
+    }
+
+    private func write(_ text: String, to child: Channel, promise: EventLoopPromise<Void>? = nil) {
+        child.writeAndFlush(
+            SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(string: text))),
+            promise: promise
+        )
+    }
+
+    func testWritesDuringRekeyArriveOnceAndInOrder() throws {
+        for serverInitiated in [false, true] {
+            let pair = try self.connectedPair()
+            defer { XCTAssertNoThrow(try pair.finish()) }
+            let child = try pair.createNewChannel()
+            try pair.interactInMemory()
+            let remote = try XCTUnwrap(pair.activeServerChannels.first)
+            let reads = ReadRecordingHandler()
+            let events = UserEventExpecter()
+            try remote.pipeline.syncOperations.addHandlers([reads, events])
+
+            self.write("a", to: child)
+            try self.startRekey(pair, serverInitiated: serverInitiated)
+            self.write("b", to: child)
+            child.triggerUserOutboundEvent(
+                SSHChannelRequestEvent.ExecRequest(command: "x", wantReply: false),
+                promise: nil
+            )
+            let done = NIOLoopBoundBox(false, eventLoop: child.eventLoop)
+            let promise = child.eventLoop.makePromise(of: Void.self)
+            promise.futureResult.whenSuccess { done.value = true }
+            self.write("c", to: child, promise: promise)
+            XCTAssertFalse(done.value)
+
+            try pair.interactInMemory()
+            self.write("d", to: child)
+            try pair.interactInMemory()
+            XCTAssertTrue(done.value)
+            let text = reads.reads.map { data -> String in
+                guard case .byteBuffer(let bytes) = data.data else { return "?" }
+                return String(buffer: bytes)
+            }
+            XCTAssertEqual(text.joined(), "abcd")
+            XCTAssertEqual(events.userEvents.filter { $0 is SSHChannelRequestEvent.ExecRequest }.count, 1)
+        }
+    }
+
+    func testAChannelOpenedDuringRekeyBecomesActive() throws {
+        for serverInitiated in [false, true] {
+            let pair = try self.connectedPair()
+            defer { XCTAssertNoThrow(try pair.finish()) }
+            try self.startRekey(pair, serverInitiated: serverInitiated)
+            let opened = NIOLoopBoundBox(false, eventLoop: pair.client.eventLoop)
+            let promise = pair.client.eventLoop.makePromise(of: Channel.self)
+            promise.futureResult.whenSuccess { _ in opened.value = true }
+            try XCTUnwrap(pair.clientSSHHandler).createChannel(promise, nil)
+            XCTAssertFalse(opened.value)
+            try pair.interactInMemory()
+            XCTAssertTrue(opened.value)
+            XCTAssertEqual(pair.activeServerChannels.count, 1)
+        }
+    }
+
+    func testADownloadContinuesAfterASlowHostKeyCheck() throws {
+        let hostKey = SlowHostKeyDelegate()
+        var harness = TestHarness()
+        harness.clientServerAuthDelegate = hostKey
+        let pair = try self.connectedPair(harness)
+        defer { XCTAssertNoThrow(try pair.finish()) }
+        let child = try pair.createNewChannel()
+        try pair.interactInMemory()
+        let reads = ReadRecordingHandler()
+        try child.pipeline.syncOperations.addHandler(reads)
+        let remote = try XCTUnwrap(pair.activeServerChannels.first)
+
+        hostKey.isSlow = true
+        try XCTUnwrap(pair.serverSSHHandler)._rekey()
+        try pair.interactInMemory()
+        let waiting = try XCTUnwrap(hostKey.waiting)
+        XCTAssertTrue(try XCTUnwrap(pair.clientSSHHandler).mustHoldChannelMessages)
+
+        // Together more than one receive window, so lost window updates stall it.
+        let window = Constants.defaultMaximumChannelPacketSize * Constants.channelWindowSizePacketMultiple
+        let part = ByteBuffer(repeating: 7, count: window / 4 * 3)
+        for _ in 0..<2 {
+            remote.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(part)), promise: nil)
+            try pair.interactInMemory()
+        }
+        waiting.succeed(())
+        try pair.interactInMemory()
+        let received = reads.reads.reduce(0) { total, data in
+            guard case .byteBuffer(let bytes) = data.data else { return total }
+            return total + bytes.readableBytes
+        }
+        XCTAssertEqual(received, part.readableBytes * 2)
+    }
+
+    func testAGlobalRequestDuringRekeyIsAnsweredAfterwards() throws {
+        let pair = try self.connectedPair()
+        defer { XCTAssertNoThrow(try pair.finish()) }
+        try self.startRekey(pair, serverInitiated: false)
+        let refused = NIOLoopBoundBox(false, eventLoop: pair.server.eventLoop)
+        let promise = pair.server.eventLoop.makePromise(of: ByteBuffer?.self)
+        promise.futureResult.whenFailure { refused.value = ($0 as? NIOSSHError)?.type == .globalRequestRefused }
+        // The server has not read the client's KEXINIT yet, so it may still ask.
+        try XCTUnwrap(pair.serverSSHHandler).sendGlobalRequestMessage(
+            .init(wantReply: true, type: .unknown("keepalive@example.com", ByteBuffer())),
+            promise: promise
+        )
+        try pair.client.writeInbound(XCTUnwrap(pair.server.readOutbound(as: IOData.self)))
+        XCTAssertFalse(refused.value)
+        try pair.interactInMemory()
+        XCTAssertTrue(refused.value)
+    }
+
+    func testAForwardingReplyDuringRekeyIsSentAfterwards() throws {
+        for accepted in [true, false] {
+            let forwarding = SlowForwardingDelegate()
+            var harness = TestHarness()
+            harness.serverGlobalRequestDelegate = forwarding
+            let pair = try self.connectedPair(harness)
+            defer { XCTAssertNoThrow(try pair.finish()) }
+            let answer = NIOLoopBoundBox<Result<GlobalRequest.TCPForwardingResponse?, Error>?>(
+                nil,
+                eventLoop: pair.client.eventLoop
+            )
+            let promise = pair.client.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
+            promise.futureResult.whenComplete { answer.value = $0 }
+            try XCTUnwrap(pair.clientSSHHandler).sendTCPForwardingRequest(
+                .listen(host: "localhost", port: 0),
+                promise: promise
+            )
+            try pair.interactInMemory()
+            try XCTUnwrap(pair.serverSSHHandler)._rekey()
+            let waiting = try XCTUnwrap(forwarding.waiting)
+            if accepted {
+                waiting.succeed(.init(boundPort: 7))
+            } else {
+                waiting.fail(EndToEndTestError.injectedTerminalWriteFailure)
+            }
+            XCTAssertNil(answer.value)
+            try pair.interactInMemory()
+            let result = try XCTUnwrap(answer.value)
+            if accepted {
+                XCTAssertEqual(try result.get(), GlobalRequest.TCPForwardingResponse(boundPort: 7))
+            } else {
+                XCTAssertThrowsError(try result.get()) {
+                    XCTAssertEqual(($0 as? NIOSSHError)?.type, .globalRequestRefused)
+                }
+            }
+        }
+    }
+}
