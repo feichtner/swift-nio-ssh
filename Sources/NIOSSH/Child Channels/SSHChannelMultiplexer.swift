@@ -206,8 +206,14 @@ extension SSHChannelMultiplexer {
 
     /// Fails held messages, either all of them or those of one channel. A held
     /// OPEN or its confirmation stays while the reservation waits for an answer.
-    private func failHeldMessages(_ error: Error, of localID: UInt32? = nil, keepingOpen: Bool = false) {
+    /// The error is created only if something waits; otherwise this allocates nothing.
+    private func failHeldMessages(
+        _ makeError: @autoclosure () -> Error,
+        of localID: UInt32? = nil,
+        keepingOpen: Bool = false
+    ) {
         guard let all = self.heldMessages else { return }
+        let error = makeError()
         var failed: [EventLoopPromise<Void>] = []
         var kept = CircularBuffer<HeldMessage>()
         for held in all {
