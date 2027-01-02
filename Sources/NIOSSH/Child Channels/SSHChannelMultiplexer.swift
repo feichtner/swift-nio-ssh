@@ -38,6 +38,22 @@ final class SSHChannelMultiplexer {
 
     var hasOwedTerminalControls: Bool { self.owedTerminalControlCount != 0 }
 
+    private struct HeldMessage {
+        var message: SSHMessage
+        var promise: EventLoopPromise<Void>?
+        var localID: UInt32?
+    }
+    // RFC 4253 section 7.1 forbids channel messages between our KEXINIT and our
+    // NEWKEYS. They wait here in order and precede every owed terminal control.
+    // Allocated only while something waits.
+    private var heldMessages: CircularBuffer<HeldMessage>?
+    private var heldBytes = 0
+    private var releasingHeldMessages = false
+
+    private var hasHeldMessages: Bool { self.heldMessages?.isEmpty == false }
+
+    var hasWaitingMessages: Bool { self.hasOwedTerminalControls || self.hasHeldMessages }
+
     private func setTerminalReservation(_ reservation: TerminalReservation, for id: UInt32) {
         if self.erroredChannels[id]?.owed != nil { self.owedTerminalControlCount -= 1 }
         if reservation.owed != nil { self.owedTerminalControlCount += 1 }
@@ -62,7 +78,7 @@ final class SSHChannelMultiplexer {
 
     private var childChannelInitializer: SSHChildChannel.Initializer?
 
-    /// Whether new channels are allowed. Set to `false` once the parent channel is shut down at the TCP level.
+    /// Whether new channels and channel messages are allowed. Set to `false` once the parent closes or is closed.
     private var canCreateNewChannels: Bool
 
     /// The maximum channel data payload size we advertise to peers when opening channels.
@@ -97,6 +113,7 @@ final class SSHChannelMultiplexer {
         self.erroredChannels.removeAll(keepingCapacity: false)
         self.owedTerminalControlCount = 0
         self.reservationCount = self.channels.count
+        self.failHeldMessages(ChannelError.ioOnClosedChannel)
     }
 }
 
@@ -139,10 +156,76 @@ extension SSHChannelMultiplexer {
             default: break
             }
         }
+        if delegate.mustHoldChannelMessages || self.releasingHeldMessages || self.hasHeldMessages {
+            self.hold(HeldMessage(message: message, promise: promise, localID: localID), delegate: delegate)
+            return
+        }
         delegate.writeFromChildChannel(message, promise)
     }
 
+    private func hold(_ held: HeldMessage, delegate: SSHMultiplexerDelegate) {
+        guard held.message.heldSize <= Constants.maximumHeldBytes - self.heldBytes else {
+            // Dropping one message would corrupt its stream, so the connection
+            // ends. Nothing held or written later may reach the wire, and the
+            // connection reports its end before any of the writes does.
+            let waiting = self.heldMessages ?? CircularBuffer()
+            self.heldMessages = nil
+            self.heldBytes = 0
+            self.canCreateNewChannels = false
+            delegate.terminalControlWriteFailed(NIOSSHError.channelResourceLimit)
+            for message in waiting { message.promise?.fail(NIOSSHError.channelResourceLimit) }
+            held.promise?.fail(NIOSSHError.channelResourceLimit)
+            return
+        }
+        self.heldBytes += held.message.heldSize
+        if self.heldMessages == nil { self.heldMessages = CircularBuffer() }
+        self.heldMessages?.append(held)
+    }
+
+    private func releaseHeldMessages() {
+        guard !self.releasingHeldMessages, self.hasHeldMessages else { return }
+        self.releasingHeldMessages = true
+        var released = false
+        // Every write is an outcall: another key exchange may have begun, or
+        // the parent may be closing or gone, so all are checked again each time.
+        while self.canCreateNewChannels, let delegate = self.delegate, delegate.canSendChannelControlMessages,
+            let held = self.heldMessages?.popFirst()
+        {
+            released = true
+            self.heldBytes -= held.message.heldSize
+            delegate.writeFromChildChannel(held.message, held.promise)
+        }
+        self.releasingHeldMessages = false
+        if !self.hasHeldMessages { self.heldMessages = nil }
+        if released { self.delegate?.flushFromChildChannel() }
+    }
+
+    /// The parent closes after a failed write, so no channel message may follow.
+    /// What is still held fails when the parent is inactive.
+    func transportIsClosing() { self.canCreateNewChannels = false }
+
+    /// Fails held messages, either all of them or those of one channel. A held
+    /// OPEN or its confirmation stays while the reservation waits for an answer.
+    private func failHeldMessages(_ error: Error, of localID: UInt32? = nil, keepingOpen: Bool = false) {
+        guard let all = self.heldMessages else { return }
+        var failed: [EventLoopPromise<Void>] = []
+        var kept = CircularBuffer<HeldMessage>()
+        for held in all {
+            if let localID, held.localID != localID || (keepingOpen && held.message.opensChannel) {
+                kept.append(held)
+            } else {
+                self.heldBytes -= held.message.heldSize
+                if let promise = held.promise { failed.append(promise) }
+            }
+        }
+        self.heldMessages = kept.isEmpty ? nil : kept
+        for promise in failed { promise.fail(error) }
+    }
+
     func drainTerminalControls() {
+        self.releaseHeldMessages()
+        // An owed CLOSE must not overtake data its channel sent earlier.
+        guard !self.hasHeldMessages, !self.releasingHeldMessages else { return }
         guard self.canCreateNewChannels, self.hasOwedTerminalControls, !self.drainingTerminalControls,
             let delegate = self.delegate
         else { return }
@@ -202,7 +285,7 @@ extension SSHChannelMultiplexer {
         }
     }
 
-    func childChannelErrored(channelID: UInt32, quarantine: Quarantine?) {
+    func childChannelErrored(channelID: UInt32, quarantine: Quarantine?, error: Error) {
         let wasLive = self.channels.removeValue(forKey: channelID) != nil
         guard wasLive || self.erroredChannels[channelID] != nil else { return }
         if self.canCreateNewChannels, let quarantine {
@@ -218,6 +301,7 @@ extension SSHChannelMultiplexer {
         } else if wasLive && self.erroredChannels[channelID] == nil {
             self.reservationCount -= 1
         }
+        self.failHeldMessages(error, of: channelID, keepingOpen: quarantine != nil)
     }
 
     var availableChannelReservations: Int {
@@ -253,6 +337,7 @@ extension SSHChannelMultiplexer {
                 self.writeFromChannel(.channelClose(.init(recipientChannel: reply.senderChannel)), nil, from: localID)
             case .channelOpenFailure where reservation.phase == .awaitingOpenResponse:
                 self.removeTerminalReservation(for: localID)
+                self.failHeldMessages(ChannelError.ioOnClosedChannel, of: localID)
             case .channelClose where reservation.phase == .awaitingClose:
                 // An ACK arriving before our queued CLOSE is serialized must
                 // not release its ID or discard the required response.
@@ -351,6 +436,7 @@ extension SSHChannelMultiplexer {
         self.erroredChannels.removeAll(keepingCapacity: false)
         self.owedTerminalControlCount = 0
         self.reservationCount = self.channels.count
+        self.failHeldMessages(ChannelError.ioOnClosedChannel)
         for channel in Array(self.channels.values) {
             channel.parentChannelInactive()
         }
@@ -426,6 +512,8 @@ protocol SSHMultiplexerDelegate {
 
     func flushFromChildChannel()
     var canSendChannelControlMessages: Bool { get }
+    /// Whether a running key exchange forbids channel messages for now.
+    var mustHoldChannelMessages: Bool { get }
     func writeTerminalControl(_ message: SSHMessage) throws
     func terminalControlWriteFailed(_ error: Error)
 }
@@ -440,6 +528,23 @@ extension SSHMultiplexerDelegate {
 }
 
 extension SSHMessage {
+    /// What one held message counts against the limit. The fixed part bounds
+    /// the number of messages that carry no data.
+    fileprivate var heldSize: Int {
+        switch self {
+        case .channelData(let m): return 128 + m.data.readableBytes
+        case .channelExtendedData(let m): return 128 + m.data.readableBytes
+        default: return 128
+        }
+    }
+
+    fileprivate var opensChannel: Bool {
+        switch self {
+        case .channelOpen, .channelOpenConfirmation: return true
+        default: return false
+        }
+    }
+
     fileprivate var recipientChannelID: UInt32? {
         switch self {
         case .channelOpenConfirmation(let m): return m.recipientChannel

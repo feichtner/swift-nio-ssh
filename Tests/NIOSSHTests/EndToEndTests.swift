@@ -1238,7 +1238,44 @@ extension EndToEndTests {
     }
 }
 
+/// Holds the first close back, like a handler that still has data to send.
+private final class DelayedCloseHandler: ChannelOutboundHandler {
+    typealias OutboundIn = Any
+    private var heldBack = false
+
+    func close(context: ChannelHandlerContext, mode: CloseMode, promise: EventLoopPromise<Void>?) {
+        if self.heldBack {
+            context.close(mode: mode, promise: promise)
+        } else {
+            self.heldBack = true
+            promise?.fail(ChannelError.operationUnsupported)
+        }
+    }
+}
+
 extension EndToEndTests {
+    func testNothingIsWrittenWhileAFailedConnectionCloses() throws {
+        let pair = BackToBackEmbeddedChannel()
+        defer { XCTAssertNoThrow(try pair.finish()) }
+        try pair.configureWithHarness(TestHarness())
+        try pair.activate()
+        try pair.interactInMemory()
+        let child = try pair.createNewChannel()
+        try pair.interactInMemory()
+        try pair.client.pipeline.syncOperations.addHandler(DelayedCloseHandler(), position: .first)
+        try XCTUnwrap(pair.clientSSHHandler)
+            .terminalControlWriteFailed(EndToEndTestError.injectedTerminalWriteFailure)
+        XCTAssertThrowsError(try pair.client.throwIfErrorCaught())
+        XCTAssertTrue(pair.client.isActive)
+        let late = NIOLoopBoundBox<Result<Void, Error>?>(nil, eventLoop: child.eventLoop)
+        child.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(string: "late"))))
+            .whenComplete { late.value = $0 }
+        XCTAssertThrowsError(try XCTUnwrap(late.value).get()) {
+            XCTAssertEqual($0 as? ChannelError, .ioOnClosedChannel)
+        }
+        XCTAssertNil(try pair.client.readOutbound(as: IOData.self))
+    }
+
     func testOrdinaryDataTrafficDoesNotScheduleTerminalControlTasks() throws {
         let pair = BackToBackEmbeddedChannel()
         defer { XCTAssertNoThrow(try pair.finish()) }

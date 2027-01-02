@@ -25,6 +25,9 @@ import XCTest
 final class DummyDelegate: SSHMultiplexerDelegate {
     var pendingChannelInitializationsCount = 0
     var canSendChannelControlMessages = true
+    var mustHoldChannelMessages = false
+    var afterWrite: (() -> Void)?
+    var flushCount = 0
     var beforeTerminalWrite: (() -> Void)?
     var terminalWriteFailure: Error?
 
@@ -54,9 +57,11 @@ final class DummyDelegate: SSHMultiplexerDelegate {
     func writeFromChildChannel(_ message: SSHMessage, _ promise: EventLoopPromise<Void>?) {
         self.writes.append((message, promise))
         self.channel?.write(message, promise: promise)
+        self.afterWrite?()
     }
 
     func flushFromChildChannel() {
+        self.flushCount += 1
         self.writes.mark()
         self.channel?.flush()
     }
@@ -3196,6 +3201,259 @@ extension ChildChannelMultiplexerTests {
             XCTAssertEqual(log.log, ["remoteEOF", "data:a", "data:b", "inputClosed", "error", "inactive"])
             XCTAssertEqual((terminal.value as? NIOSSHError)?.type, .protocolViolation)
             XCTAssertFalse(child.isActive)
+        }
+    }
+}
+
+extension ChildChannelMultiplexerTests {
+    private func setKeyExchange(_ running: Bool, _ h: TestHarness) {
+        h.delegate.mustHoldChannelMessages = running
+        h.delegate.canSendChannelControlMessages = !running
+        if !running { h.multiplexer.drainTerminalControls() }
+    }
+
+    private func data(_ text: String, peerID: UInt32) -> SSHMessage {
+        .channelData(.init(recipientChannel: peerID, data: ByteBuffer(string: text)))
+    }
+
+    private func write(_ text: String, to child: Channel) -> NIOLoopBoundBox<Result<Void, Error>?> {
+        let result = NIOLoopBoundBox<Result<Void, Error>?>(nil, eventLoop: child.eventLoop)
+        child.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(string: text))))
+            .whenComplete { result.value = $0 }
+        return result
+    }
+
+    func testHeldDataPrecedesTheCloseOfItsChannel() throws {
+        let h = self.harness()
+        defer { h.finish() }
+        let (child, _) = try self.activeAbortTestChild(h, peerID: 90)
+        let before = h.delegate.writes.count
+        self.setKeyExchange(true, h)
+        let first = self.write("first", to: child)
+        let second = self.write("second", to: child)
+        child.close(promise: nil)
+        XCTAssertEqual(h.delegate.writes.count, before)
+        XCTAssertNil(first.value)
+        let flushes = h.delegate.flushCount
+        h.multiplexer.drainTerminalControls()
+        XCTAssertEqual(h.delegate.flushCount, flushes, "nothing was released, so nothing is flushed")
+        self.setKeyExchange(false, h)
+        XCTAssertEqual(
+            h.flushedMessages.dropFirst(before),
+            [
+                self.data("first", peerID: 90), self.data("second", peerID: 90),
+                .channelClose(.init(recipientChannel: 90)),
+            ]
+        )
+        XCTAssertNoThrow(try XCTUnwrap(first.value).get())
+        XCTAssertNoThrow(try XCTUnwrap(second.value).get())
+    }
+
+    func testAbortDropsHeldDataOfItsOwnChannelOnly() throws {
+        let h = self.harness()
+        defer { h.finish() }
+        let (aborted, _) = try self.activeAbortTestChild(h, peerID: 91)
+        let (sibling, _) = try self.activeAbortTestChild(h, peerID: 92)
+        let before = h.delegate.writes.count
+        self.setKeyExchange(true, h)
+        let lost = self.write("lost", to: aborted)
+        let kept = self.write("kept", to: sibling)
+        self.assertAbortTerminal(aborted, h)
+        XCTAssertThrowsError(try XCTUnwrap(lost.value).get()) {
+            XCTAssertEqual(($0 as? NIOSSHError)?.type, .channelAborted)
+        }
+        XCTAssertNil(kept.value)
+        self.setKeyExchange(false, h)
+        XCTAssertEqual(
+            h.flushedMessages.dropFirst(before),
+            [self.data("kept", peerID: 92), .channelClose(.init(recipientChannel: 91))]
+        )
+    }
+
+    func testAbortKeepsAHeldOpenSoItsReservationCanEnd() throws {
+        let h = self.harness(maximumReservations: 1)
+        defer { h.finish() }
+        self.setKeyExchange(true, h)
+        var captured: Channel?
+        h.multiplexer.createChildChannel(channelType: .session) { child, _ in
+            captured = child
+            return child.eventLoop.makeSucceededFuture(())
+        }
+        self.assertAbortTerminal(try XCTUnwrap(captured), h)
+        XCTAssertTrue(h.flushedMessages.isEmpty)
+        self.setKeyExchange(false, h)
+        let id = try XCTUnwrap(self.assertChannelOpen(h.flushedMessages.first))
+        try h.multiplexer.receiveMessage(self.openConfirmation(originalChannelID: id, peerChannelID: 93))
+        XCTAssertEqual(self.closeCount(h, peerID: 93), 1)
+        try h.multiplexer.receiveMessage(self.close(peerChannelID: id))
+        XCTAssertEqual(h.multiplexer.availableChannelReservations, 1)
+    }
+
+    func testAbortKeepsAHeldConfirmationBeforeTheClose() throws {
+        var captured: Channel?
+        let h = self.harness(maximumReservations: 1) { child, _ in
+            captured = child
+            return child.eventLoop.makeSucceededFuture(())
+        }
+        defer { h.finish() }
+        self.setKeyExchange(true, h)
+        try h.multiplexer.receiveMessage(self.openRequest(channelID: 98))
+        self.assertAbortTerminal(try XCTUnwrap(captured), h)
+        XCTAssertEqual(h.delegate.writes.count, 0)
+        self.setKeyExchange(false, h)
+        XCTAssertEqual(h.flushedMessages.count, 2)
+        guard case .channelOpenConfirmation(let reply)? = h.flushedMessages.first else {
+            return XCTFail("The peer needs the confirmation before the CLOSE")
+        }
+        XCTAssertEqual(reply.recipientChannel, 98)
+        XCTAssertEqual(self.closeCount(h, peerID: 98), 1)
+    }
+
+    func testTheReleaseStopsWhenTheConnectionCloses() throws {
+        let h = self.harness()
+        defer { h.finish() }
+        let (child, _) = try self.activeAbortTestChild(h, peerID: 99)
+        let before = h.delegate.writes.count
+        self.setKeyExchange(true, h)
+        _ = self.write("1", to: child)
+        let second = self.write("2", to: child)
+        h.delegate.afterWrite = { [unowned multiplexer = h.multiplexer] in multiplexer.transportIsClosing() }
+        self.setKeyExchange(false, h)
+        XCTAssertEqual(h.flushedMessages.dropFirst(before), [self.data("1", peerID: 99)])
+        XCTAssertNil(second.value)
+        h.multiplexer.parentChannelInactive()
+        XCTAssertThrowsError(try XCTUnwrap(second.value).get())
+        XCTAssertEqual(h.delegate.writes.count, before + 1)
+    }
+
+    func testAnotherKeyExchangeStopsTheReleaseWithoutReordering() throws {
+        let h = self.harness()
+        defer { h.finish() }
+        let (child, _) = try self.activeAbortTestChild(h, peerID: 94)
+        let before = h.delegate.writes.count
+        self.setKeyExchange(true, h)
+        _ = self.write("1", to: child)
+        _ = self.write("2", to: child)
+        h.delegate.afterWrite = { [unowned delegate = h.delegate] in
+            delegate.mustHoldChannelMessages = true
+            delegate.canSendChannelControlMessages = false
+        }
+        self.setKeyExchange(false, h)
+        h.delegate.afterWrite = nil
+        _ = self.write("3", to: child)
+        XCTAssertEqual(h.flushedMessages.dropFirst(before), [self.data("1", peerID: 94)])
+        self.setKeyExchange(false, h)
+        XCTAssertEqual(
+            Array(h.flushedMessages.dropFirst(before)),
+            ["1", "2", "3"].map { self.data($0, peerID: 94) }
+        )
+    }
+
+    func testNewWritesStayBehindHeldOnesUntilTheRelease() throws {
+        let h = self.harness()
+        defer { h.finish() }
+        let (child, _) = try self.activeAbortTestChild(h, peerID: 97)
+        let before = h.delegate.writes.count
+        self.setKeyExchange(true, h)
+        _ = self.write("1", to: child)
+        _ = self.write("2", to: child)
+        // Our NEWKEYS is out, the scheduled release has not run yet.
+        h.delegate.mustHoldChannelMessages = false
+        h.delegate.canSendChannelControlMessages = true
+        _ = self.write("3", to: child)
+        XCTAssertEqual(h.delegate.writes.count, before)
+        // One more write, and the CLOSE, arrive from inside the release.
+        h.delegate.afterWrite = { [unowned delegate = h.delegate] in
+            guard delegate.writes.count == before + 3 else { return }
+            _ = self.write("4", to: child)
+            child.close(promise: nil)
+            XCTAssertEqual(delegate.writes.count, before + 3)
+        }
+        h.multiplexer.drainTerminalControls()
+        h.delegate.afterWrite = nil
+        XCTAssertEqual(
+            Array(h.flushedMessages.dropFirst(before)),
+            ["1", "2", "3", "4"].map { self.data($0, peerID: 97) } + [.channelClose(.init(recipientChannel: 97))]
+        )
+    }
+
+    func testARefusedOpenIsNotSentAfterTheKeyExchange() throws {
+        for aborted in [false, true] {
+            let h = self.harness(maximumReservations: 1)
+            defer { h.finish() }
+            self.setKeyExchange(true, h)
+            var captured: Channel?
+            h.multiplexer.createChildChannel(channelType: .session) { child, _ in
+                captured = child
+                return child.eventLoop.makeSucceededFuture(())
+            }
+            if aborted { self.assertAbortTerminal(try XCTUnwrap(captured), h) }
+            try h.multiplexer.receiveMessage(self.openFailure(originalChannelID: 0, reasonCode: 1))
+            XCTAssertEqual(h.multiplexer.availableChannelReservations, 1)
+            self.setKeyExchange(false, h)
+            XCTAssertEqual(h.delegate.writes.count, 0)
+        }
+    }
+
+    func testHeldMessagesAreBoundedAndEndTheConnection() throws {
+        let h = self.harness()
+        defer { h.finish() }
+        let (child, _) = try self.activeAbortTestChild(h, peerID: 95)
+        let chunk = ByteBuffer(repeating: 0, count: Constants.maximumHeldBytes / 2 - 128)
+        let message = SSHMessage.channelData(.init(recipientChannel: 95, data: chunk))
+        // Room returns after a release and after an abort.
+        for abort in [false, true] {
+            self.setKeyExchange(true, h)
+            h.multiplexer.writeFromChannel(message, nil, from: 0)
+            h.multiplexer.writeFromChannel(message, nil, from: 0)
+            XCTAssertTrue(h.delegate._channel.isActive)
+            if abort { self.assertAbortTerminal(child, h) } else { self.setKeyExchange(false, h) }
+        }
+        let before = h.delegate.writes.count
+        let errors = NIOLoopBoundBox<[Error]>([], eventLoop: h.eventLoop)
+        let held = h.eventLoop.makePromise(of: Void.self)
+        let parent = NIOLoopBound(h.delegate._channel, eventLoop: h.eventLoop)
+        held.futureResult.whenFailure {
+            errors.value.append($0)
+            XCTAssertFalse(parent.value.isActive, "the connection must report its end first")
+        }
+        h.multiplexer.writeFromChannel(message, held)
+        h.multiplexer.writeFromChannel(message, nil)
+        XCTAssertTrue(h.delegate._channel.isActive)
+        XCTAssertEqual(errors.value.count, 0)
+        let refused = h.eventLoop.makePromise(of: Void.self)
+        refused.futureResult.whenFailure { errors.value.append($0) }
+        h.multiplexer.writeFromChannel(.requestFailure, refused)
+        XCTAssertEqual(
+            errors.value.map { ($0 as? NIOSSHError)?.type },
+            [.channelResourceLimit, .channelResourceLimit]
+        )
+        XCTAssertFalse(h.delegate._channel.isActive)
+        XCTAssertThrowsError(try h.delegate._channel.throwIfErrorCaught())
+        // The smaller message would fit again, but must not leave a gap.
+        h.multiplexer.writeFromChannel(.requestFailure, nil)
+        self.setKeyExchange(false, h)
+        XCTAssertEqual(h.delegate.writes.count, before)
+    }
+
+    func testTheEndOfTheConnectionFailsHeldWrites() throws {
+        for handlerRemoved in [false, true] {
+            let h = self.harness()
+            defer { h.finish() }
+            let (child, _) = try self.activeAbortTestChild(h, peerID: 96)
+            let before = h.delegate.writes.count
+            self.setKeyExchange(true, h)
+            let held = self.write("held", to: child)
+            if handlerRemoved {
+                h.multiplexer.parentHandlerRemoved()
+            } else {
+                h.multiplexer.parentChannelInactive()
+            }
+            XCTAssertThrowsError(try XCTUnwrap(held.value).get()) {
+                XCTAssertEqual($0 as? ChannelError, .ioOnClosedChannel)
+            }
+            self.setKeyExchange(false, h)
+            XCTAssertEqual(h.delegate.writes.count, before)
         }
     }
 }
