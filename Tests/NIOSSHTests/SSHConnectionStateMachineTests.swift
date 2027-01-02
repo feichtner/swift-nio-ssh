@@ -779,6 +779,12 @@ final class SSHConnectionStateMachineTests: XCTestCase {
                 )
             )
         }
+
+        // Once the client reads that KEXINIT, its own channel messages have to wait.
+        XCTAssertFalse(client.mustHoldChannelMessages)
+        client.bufferInboundData(&buffer)
+        XCTAssertNoThrow(try client.processInboundMessage(allocator: allocator, loop: loop))
+        XCTAssertTrue(client.mustHoldChannelMessages)
     }
 
     func testWeTolerateMultipleStarts() throws {

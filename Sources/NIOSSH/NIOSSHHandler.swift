@@ -51,7 +51,7 @@ public final class NIOSSHHandler {
     private(set) var terminalControlDrainScheduled = false
 
     private func scheduleTerminalControlDrain() {
-        guard self.multiplexer?.hasOwedTerminalControls == true, self.canSendChannelControlMessages,
+        guard self.multiplexer?.hasWaitingMessages == true, self.canSendChannelControlMessages,
             !self.terminalControlDrainScheduled, let context = self.context
         else { return }
         self.terminalControlDrainScheduled = true
@@ -432,7 +432,8 @@ extension NIOSSHHandler {
             if message.wantReply {
                 // There's no way to tell what message this is and how to respond from here.
                 // The only reasonable solution is to reply `SSH_MSG_REQUEST_FAILURE`
-                try self.writeMessage(.init(.requestFailure), context: context)
+                // The multiplexer keeps the reply until a running key exchange allows it.
+                self.multiplexer?.writeFromChannel(.requestFailure, nil)
             }
             return
         case .tcpipForward(let host, let port):
@@ -478,26 +479,19 @@ extension NIOSSHHandler {
                 return
             }
 
-            do {
-                switch result {
-                case .success(let tcpForwardingResponse):
-                    try self.writeMessage(
-                        .init(
-                            .requestSuccess(
-                                .init(.tcpForwarding(tcpForwardingResponse), allocator: context.channel.allocator)
-                            )
-                        ),
-                        context: context
-                    )
-                    context.flush()
-                case .failure:
-                    // We don't care why, we just say no.
-                    try self.writeMessage(.init(.requestFailure), context: context)
-                    context.flush()
-                }
-            } catch {
-                context.fireErrorCaught(error)
+            switch result {
+            case .success(let tcpForwardingResponse):
+                self.multiplexer?.writeFromChannel(
+                    .requestSuccess(
+                        .init(.tcpForwarding(tcpForwardingResponse), allocator: context.channel.allocator)
+                    ),
+                    nil
+                )
+            case .failure:
+                // We don't care why, we just say no.
+                self.multiplexer?.writeFromChannel(.requestFailure, nil)
             }
+            context.flush()
         }
     }
 
@@ -605,7 +599,7 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
         self.context != nil && !self.writingFrame && self.stateMachine.canSendChannelControlMessages
     }
 
-    var mustHoldChannelMessages: Bool { false }
+    var mustHoldChannelMessages: Bool { self.stateMachine.mustHoldChannelMessages }
 
     func writeTerminalControl(_ message: SSHMessage) throws {
         try self.writeTerminalControl(message, promise: nil)
@@ -644,7 +638,7 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
         do {
             switch message {
             case .channelClose, .channelOpenFailure:
-                // Unreserved responses do not queue, but own the same complete
+                // Unreserved responses wait only for a key exchange, but own the same
                 // synchronous/asynchronous failure observation as reserved ones.
                 try self.writeTerminalControl(message, promise: promise)
             default:
